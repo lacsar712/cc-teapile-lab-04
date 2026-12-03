@@ -59,6 +59,15 @@ CREATE TABLE IF NOT EXISTS audit_log(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   table_name TEXT, row_id INTEGER, action TEXT, detail TEXT, actor TEXT, created_at TEXT
 );
+-- TP-F04 选定的工程形态：温湿「已巡凭证」写入渥堆切流账册（本表为唯一被选边）。
+-- 水分抽检只读本账册的已巡集合，未巡/回刷影不进本册；旧 climate_patrol 行降为明细轨。
+CREATE TABLE IF NOT EXISTS patrol_credential(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pile_no TEXT NOT NULL, patrol_no TEXT NOT NULL,
+  temp_c REAL NOT NULL, rh_pct REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT '已巡', actor TEXT, created_at TEXT,
+  UNIQUE(pile_no, patrol_no)
+);
 """
 
 

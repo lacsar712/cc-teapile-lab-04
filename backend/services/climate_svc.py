@@ -1,10 +1,17 @@
 # -*- coding: utf-8 -*-
-"""渥堆发酵仓 · 温湿巡检（茶叶主链，非窑火/冷链/色牢度同骨）。"""
+"""渥堆发酵仓 · 温湿巡检（茶叶主链，非窑火/冷链/色牢度同骨）。
+
+TP-F04 切流形态：本工序双写两轨——
+  * 「已巡凭证」写入渥堆切流账册 patrol_credential，为抽检闸口唯一被选边；
+  * climate_patrol 旧轨继续落明细，抽检侧不再直接读它做放行。
+已巡凭证拒回刷（不得回退未巡），越带读数不得入账。
+"""
 from __future__ import annotations
 
 from typing import Any
 
 from db import audit, connect, now_iso
+from services.policy import assert_climate_reading
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -17,6 +24,86 @@ def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         r = conn.execute("SELECT * FROM climate_patrol WHERE id=?", (item_id,)).fetchone()
     return dict(r) if r else None
+
+
+def credential_for(pile_no: str, patrol_no: str) -> dict[str, Any] | None:
+    """切流账册里某条巡检凭证（未巡不入册）。"""
+    with connect() as conn:
+        r = conn.execute(
+            "SELECT * FROM patrol_credential WHERE pile_no=? AND patrol_no=?",
+            (pile_no, patrol_no),
+        ).fetchone()
+    return dict(r) if r else None
+
+
+def latest_patrol(pile_no: str) -> dict[str, Any] | None:
+    with connect() as conn:
+        r = conn.execute(
+            "SELECT * FROM climate_patrol WHERE pile_no=? ORDER BY id DESC LIMIT 1",
+            (pile_no,),
+        ).fetchone()
+    return dict(r) if r else None
+
+
+def latest_credential(pile_no: str) -> dict[str, Any] | None:
+    """该批最新巡检行若为已巡，取它对应的凭证；未巡/无凭证返回 None。"""
+    latest = latest_patrol(pile_no)
+    if not latest or latest.get("status") != "已巡":
+        return None
+    return credential_for(pile_no, str(latest.get("patrol_no")))
+
+
+def _write_credential(conn, pile_no: str, patrol_no: str, temp_c: float, rh_pct: float, actor: str) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO patrol_credential(pile_no, patrol_no, temp_c, rh_pct, status, actor, created_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (pile_no, patrol_no, temp_c, rh_pct, "已巡", actor, now_iso()),
+    )
+
+
+def patrol_light() -> dict[str, Any]:
+    """巡检灯：逐堆按最新巡检态点灯，绿=已巡凭证在切流账册，红=未巡。"""
+    with connect() as conn:
+        piles = [r["pile_no"] for r in conn.execute("SELECT DISTINCT pile_no FROM pile_batch ORDER BY pile_no").fetchall()]
+    items: list[dict[str, Any]] = []
+    for pile_no in piles:
+        latest = latest_patrol(pile_no)
+        status = str(latest.get("status")) if latest else None
+        cred = credential_for(pile_no, str(latest.get("patrol_no"))) if latest and status == "已巡" else None
+        green = status == "已巡" and cred is not None
+        items.append({
+            "pile_no": pile_no,
+            "patrol_no": latest.get("patrol_no") if latest else None,
+            "status": status or "无巡检",
+            "light": "green" if green else "red",
+            "credential": cred is not None,
+            "text": "已巡，可抽水分" if green else "温湿未巡不得抽水分",
+        })
+    return {"items": items, "green_count": sum(1 for i in items if i["light"] == "green")}
+
+
+def backfill_credentials() -> int:
+    """旧轨迁移：把历史已巡且读数在工艺带内的行补入切流账册（只读归档仍保留）。
+
+    已巡行若读数越带，不入册（旧轨沉为只读归档，现行改绑新轨）。
+    """
+    with connect() as conn:
+        rows = conn.execute("SELECT * FROM climate_patrol WHERE status='已巡'").fetchall()
+        added = 0
+        for row in rows:
+            try:
+                assert_climate_reading(float(row["temp_c"]), float(row["rh_pct"]))
+            except ValueError:
+                continue
+            before = conn.execute(
+                "SELECT COUNT(*) AS c FROM patrol_credential WHERE pile_no=? AND patrol_no=?",
+                (row["pile_no"], row["patrol_no"]),
+            ).fetchone()["c"]
+            if not before:
+                _write_credential(conn, row["pile_no"], row["patrol_no"], float(row["temp_c"]), float(row["rh_pct"]), "migrate")
+                added += 1
+        conn.commit()
+    return added
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -36,11 +123,12 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         raise ValueError("status不能为空")
     data["temp_c"] = float(data["temp_c"])
     data["rh_pct"] = float(data["rh_pct"])
+    if data["status"] == "已巡":
+        assert_climate_reading(data["temp_c"], data["rh_pct"])
 
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
-    if 'actor' in ['patrol_no', 'pile_no', 'temp_c', 'rh_pct', 'status', 'note', 'actor', 'created_at', 'updated_at']:
-        data["actor"] = actor or data.get("actor") or "system"
+    data["actor"] = actor or data.get("actor") or "system"
     cols = ['patrol_no', 'pile_no', 'temp_c', 'rh_pct', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(c) for c in cols]
     ph = ", ".join("?" for _ in cols)
@@ -49,6 +137,9 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
             "INSERT INTO climate_patrol (" + ", ".join(cols) + ") VALUES (" + ph + ")",
             values,
         )
+        if data["status"] == "已巡":
+            _write_credential(conn, str(data["pile_no"]), str(data["patrol_no"]),
+                              data["temp_c"], data["rh_pct"], data["actor"])
         conn.commit()
         item_id = int(cur.lastrowid)
     audit("climate_patrol", item_id, "create", "温湿巡检写入", actor)
@@ -66,17 +157,26 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
+    if status == "已巡":
+        assert_climate_reading(float(old["temp_c"]), float(old["rh_pct"]))
+    if old.get("status") == "已巡":
+        # 已巡凭证以切流账册为准，拒回刷为未巡，避免巡检灯与凭证各说各话。
+        raise ValueError("已巡凭证不得回刷为未巡；如需新态请另记一条巡检")
     with connect() as conn:
         conn.execute(
             "UPDATE climate_patrol SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
+        if status == "已巡":
+            _write_credential(conn, str(old["pile_no"]), str(old["patrol_no"]),
+                              float(old["temp_c"]), float(old["rh_pct"]), actor or "system")
         conn.commit()
     audit("climate_patrol", item_id, "status", transition_note("climate_patrol", str(old.get("status")), status), actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
     return item
+
 
 
 def search_keyword(kw: str) -> list[dict[str, Any]]:

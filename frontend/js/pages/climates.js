@@ -2,12 +2,37 @@
 (function () {
   const api = "/api/climates";
   const title = "温湿巡检";
+
+  async function refreshLights() {
+    const box = document.getElementById("light-box");
+    if (!box) return;
+    try {
+      const data = await TP.get(api + "/patrol_light");
+      const items = data.items || [];
+      if (!items.length) {
+        box.innerHTML = '<span class="muted">暂无渥堆批</span>';
+        return;
+      }
+      box.innerHTML = '<p class="muted">绿灯 ' + (data.green_count || 0) + ' / ' + items.length + '，绿=已巡凭证在切流账册</p>' +
+        '<div class="readiness-grid">' + items.map(i =>
+          `<div class="readiness-card ${i.light === "green" ? "" : "blocked"}">` +
+          `<div class="status-pill">${i.pile_no}</div>` +
+          `<div class="chip ${i.light === "green" ? "ok" : "warn"}">${i.status}</div>` +
+          `<p class="muted">${i.patrol_no || "无巡检号"} · ${i.text}</p></div>`
+        ).join("") + "</div>";
+    } catch (ex) {
+      box.textContent = ex.message || String(ex);
+    }
+  }
+
   async function refresh() {
     const rows = await TP.get(api);
-    TP.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "note"]);
+    TP.renderTable(document.getElementById("data-table"), rows.items || [], ["patrol_no", "pile_no", "temp_c", "rh_pct", "status", "note"]);
     const sum = await TP.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
+    await refreshLights();
   }
+
   function bind() {
     TP.wireChrome();
     document.getElementById("btn-refresh").onclick = () => refresh().catch((e) => TP.flash(e, true));
@@ -37,6 +62,7 @@
       }
     };
   }
+
   function start() {
     bind();
     setTimeout(async () => {

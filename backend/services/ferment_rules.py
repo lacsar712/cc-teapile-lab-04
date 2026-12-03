@@ -42,6 +42,10 @@ def readiness_from_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
     checks.append({"code": "open_turn", "title": "可否开翻堆", "ok": turn_ok, "detail": turn_msg})
 
     moist_ok, moist_msg = can_draw_moisture(_st(climate))
+    draw = snap.get("draw")
+    if draw:
+        # 联读锁优先：只认温湿切流账册已巡凭证 + 同批测次只许一条。
+        moist_ok, moist_msg = bool(draw.get("sampleable")), str(draw.get("reason") or "")
     checks.append({"code": "draw_moisture", "title": "可否抽水分", "ok": moist_ok, "detail": moist_msg})
 
     judge_ok, judge_msg = can_judge_endpoint(_st(moisture), _st(turn), _st(climate))

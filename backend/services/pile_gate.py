@@ -1,13 +1,54 @@
 # -*- coding: utf-8 -*-
-"""渥堆联读闸：跨表只读拼装，不替代各工序写口。"""
+"""渥堆联读闸：跨表只读拼装，不替代各工序写口。
+
+TP-F04：抽检闸口只读温湿切流账册（patrol_credential）的已巡集合；
+climate_patrol 旧轨仅作巡检明细，不再单独放行。联读锁给出可抽/拒因与巡检灯。
+"""
 from __future__ import annotations
 from typing import Any
 from db import connect
+from services import climate_svc
 from services.ferment_rules import readiness_from_snapshot
 
 
 def _row(conn, sql: str, args: tuple = ()) -> Any:
     return conn.execute(sql, args).fetchone()
+
+
+def _patrol_detail(pile_no: str) -> dict[str, Any]:
+    """水分表对巡检详情逐项读：最新巡检行 + 切流账册凭证态。"""
+    latest = climate_svc.latest_patrol(pile_no)
+    cred = climate_svc.latest_credential(pile_no)
+    if not latest:
+        return {
+            "pile_no": pile_no,
+            "patrol_no": None,
+            "status": "无巡检",
+            "light": "red",
+            "credential": False,
+            "text": "温湿未巡不得抽水分",
+        }
+    green = str(latest.get("status")) == "已巡" and cred is not None
+    return {
+        "pile_no": pile_no,
+        "patrol_no": latest.get("patrol_no"),
+        "status": latest.get("status"),
+        "temp_c": latest.get("temp_c"),
+        "rh_pct": latest.get("rh_pct"),
+        "note": latest.get("note"),
+        "light": "green" if green else "red",
+        "credential": cred is not None,
+        "text": "已巡，可抽水分" if green else "温湿未巡不得抽水分",
+    }
+
+
+def _draw_gate(patrol: dict[str, Any], moisture: Any) -> dict[str, Any]:
+    """联读锁：最新巡检态 + 已巡凭证 + 同批测次，给出可抽/拒因。"""
+    if patrol["status"] != "已巡" or not patrol["credential"]:
+        return {"sampleable": False, "reason": "温湿未巡不得抽水分"}
+    if moisture is not None:
+        return {"sampleable": False, "reason": "该渥堆批已有测次，同批测次只许一条"}
+    return {"sampleable": True, "reason": "可抽水分"}
 
 
 def snapshot(pile_no: str) -> dict[str, Any]:
@@ -29,13 +70,16 @@ def snapshot(pile_no: str) -> dict[str, Any]:
         turn_count = conn.execute(
             "SELECT COUNT(*) AS c FROM turn_log WHERE pile_no=? AND status='已翻'", (pile_no,)
         ).fetchone()["c"]
+    patrol = _patrol_detail(pile_no)
     snap = {
         "pile_no": pile_no,
         "intake": dict(intake) if intake else None,
         "pile": dict(pile) if pile else None,
         "turn": dict(turn) if turn else None,
         "climate": dict(climate) if climate else None,
+        "patrol": patrol,
         "moisture": dict(moisture) if moisture else None,
+        "draw": _draw_gate(patrol, moisture),
         "judge": dict(judge) if judge else None,
         "store": dict(store) if store else None,
         "blend": dict(blend) if blend else None,
@@ -46,7 +90,7 @@ def snapshot(pile_no: str) -> dict[str, Any]:
 
 
 def triage() -> dict[str, Any]:
-    """只读阻断提示队列（页面可见中文）。"""
+    """只读阻断提示队列（页面可见中文）。温湿按每堆最新巡检态判，不被历史未巡影骗。"""
     hints: list[dict[str, str]] = []
     with connect() as conn:
         for row in conn.execute("SELECT * FROM leaf_intake WHERE status='待验收'").fetchall():
@@ -57,8 +101,12 @@ def triage() -> dict[str, Any]:
             hints.append({"kind": "正式渥堆", "ref": row["pile_no"], "text": "正式渥堆档禁回改试堆；进行中禁改目标含水工艺档"})
         for row in conn.execute("SELECT * FROM pile_batch WHERE status='已出堆'").fetchall():
             hints.append({"kind": "已出堆", "ref": row["pile_no"], "text": "已出堆禁回退渥堆中"})
-        for row in conn.execute("SELECT * FROM climate_patrol WHERE status='未巡'").fetchall():
-            hints.append({"kind": "温湿未巡", "ref": row["pile_no"], "text": "温湿未巡不得抽水分"})
+        piles = [r["pile_no"] for r in conn.execute("SELECT DISTINCT pile_no FROM pile_batch").fetchall()]
+    for pile_no in piles:
+        patrol = _patrol_detail(pile_no)
+        if patrol["status"] != "已巡" or not patrol["credential"]:
+            hints.append({"kind": "温湿未巡", "ref": pile_no, "text": "温湿未巡不得抽水分"})
+    with connect() as conn:
         for row in conn.execute("SELECT * FROM moisture_test WHERE status='未测'").fetchall():
             hints.append({"kind": "水分未测", "ref": row["pile_no"], "text": "水分未测不得判发酵终点"})
         for row in conn.execute("SELECT * FROM ferment_judge WHERE status='退堆'").fetchall():

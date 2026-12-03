@@ -6,16 +6,27 @@ from bottle import Bottle, request, response, static_file, redirect
 from auth import ensure_users, login
 from session_util import current_user, require_login, require_write
 from seed import seed_data
-from services import pile_gate
+from services import climate_svc, pile_gate
 from services.policy import policy_bundle
 
 FRONTEND = Path(os.environ.get("TEAPILE_FRONTEND") or str(Path(__file__).resolve().parents[1] / "frontend"))
 PAGE_SLUGS = ['leaves', 'piles', 'turns', 'climates', 'moistures', 'judges', 'drystores', 'blends']
 
 
+def _query_text(name: str) -> str:
+    """Bottle 以 latin1 解 query，中文堆号会被拆成乱码；按 utf-8 还原一次。"""
+    raw = request.query.get(name) or ""
+    try:
+        return raw.encode("latin1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return raw
+
+
 def create_app() -> Bottle:
     ensure_users()
     seed_data()
+    # TP-F04 切流迁移：旧轨已巡且读数在工艺带内的行补入渥堆切流账册。
+    climate_svc.backfill_credentials()
     app = Bottle()
 
     @app.get("/login")
@@ -50,7 +61,7 @@ def create_app() -> Bottle:
     @app.get("/api/gate/snapshot")
     def api_snapshot():
         require_login()
-        return pile_gate.snapshot(request.query.get("pile_no") or "")
+        return pile_gate.snapshot(_query_text("pile_no"))
 
     @app.get("/api/gate/triage")
     def api_triage():
@@ -61,6 +72,18 @@ def create_app() -> Bottle:
     def api_board():
         require_login()
         return pile_gate.board()
+
+    @app.get("/api/climates/patrol_light")
+    def api_patrol_light():
+        require_login()
+        from services import climate_svc as svc
+        return svc.patrol_light()
+
+    @app.get("/api/moistures/reconcile")
+    def api_reconcile_moistures():
+        require_login()
+        from services import moisture_svc as svc
+        return svc.reconcile()
 
 
     @app.get("/api/leaves")

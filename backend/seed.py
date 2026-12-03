@@ -85,6 +85,15 @@ def seed_data() -> None:
             "INSERT INTO climate_patrol(patrol_no, pile_no, temp_c, rh_pct, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
             ("CL-03", "PILE-景迈03", 55.0, 80.0, "已巡", "seed", "seed", ts, ts),
         )
+        # TP-F04 切流迁移：历史已巡且读数在工艺带内的行，同步写入渥堆切流账册（唯一被选边）。
+        for patrol_no, pile_no, temp_c, rh_pct in (
+            ("CL-01", "PILE-勐海01", 52.0, 78.0),
+            ("CL-03", "PILE-景迈03", 55.0, 80.0),
+        ):
+            conn.execute(
+                "INSERT OR IGNORE INTO patrol_credential(pile_no, patrol_no, temp_c, rh_pct, status, actor, created_at) VALUES (?,?,?,?,?,?,?)",
+                (pile_no, patrol_no, temp_c, rh_pct, "已巡", "migrate", ts),
+            )
         conn.execute(
             "INSERT INTO dry_store(store_no, pile_no, days, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
             ("DS-02", "PILE-景迈03", 0.0, "待干仓", "退堆旁路样例", "seed", ts, ts),
